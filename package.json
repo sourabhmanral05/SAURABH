@@ -4,14 +4,19 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "node check-storage.js"
+    "check": "node check-storage.js",
+    "test:upload": "node test-upload.js"
   },
   "engines": {
     "node": ">=20"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1195.0",
+    "@aws-sdk/s3-presigned-post": "^3.1195.0",
     "@aws-sdk/s3-request-presigner": "^3.1195.0",
-    "dotenv": "^18.0.10"
+    "@neon/config": "^1.18.2",
+    "@neon/env": "^2.1.31",
+    "dotenv": "^18.0.10",
+    "files-sdk": "^3.2.4"
   }
 }

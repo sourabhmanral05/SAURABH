@@ -10,3 +10,6 @@ node_modules/
 !.dev.vars.example
 # The billing app keeps its login password in this file
 config.json
+
+# Neon CLI local link (project/branch IDs for this machine only)
+.neon
