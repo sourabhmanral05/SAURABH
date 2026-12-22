@@ -1,0 +1,997 @@
+Adds a File Storage page to the billing_fifo app (Neon Object Storage, or any other
+S3-compatible bucket). Made against main at 968f25b.
+
+To apply it, run this in the billing_fifo folder:
+
+    git apply path/to/billing_fifo-storage.patch
+    npm install
+
+On Windows, Git may print "trailing whitespace" warnings. They are harmless.
+Then follow "File storage (optional)" in CLOUDFLARE_DEPLOYMENT_GUIDE.md.
+
+diff --git a/.dev.vars.example b/.dev.vars.example
+index 9ab459e..ff56a98 100644
+--- a/.dev.vars.example
++++ b/.dev.vars.example
+@@ -5,3 +5,10 @@ ORIGIN_BASE_URL="https://your-separate-tunnel-origin.example.com"
+ # CF_ACCESS_CLIENT_SECRET="your-client-secret"
+ # Optional: only if the Flask origin has FIFO_ORIGIN_TOKEN configured.
+ # ORIGIN_AUTH_TOKEN="your-random-origin-token"
++
++# Optional: file storage on Neon Object Storage, or any other S3-compatible bucket.
++# AWS_ENDPOINT_URL_S3="https://your-branch-id.storage.c-1.us-east-2.aws.neon.tech"
++# AWS_REGION="us-east-2"
++# AWS_ACCESS_KEY_ID="nak_live_..."
++# AWS_SECRET_ACCESS_KEY="nsk_live_..."
++# S3_BUCKET="your-bucket-name"
+diff --git a/CLOUDFLARE_DEPLOYMENT_GUIDE.md b/CLOUDFLARE_DEPLOYMENT_GUIDE.md
+index 29c7d36..b0c4dd0 100644
+--- a/CLOUDFLARE_DEPLOYMENT_GUIDE.md
++++ b/CLOUDFLARE_DEPLOYMENT_GUIDE.md
+@@ -149,6 +149,44 @@ it is not a replacement for Access or application authentication.
+ For local Worker-only development, copy `.dev.vars.example` to `.dev.vars` and
+ fill placeholders privately. Never route local tests to a production database.
+ 
++### File storage (optional)
++
++The **File Storage** page keeps CSV and Excel files in an S3-compatible bucket,
++such as Neon Object Storage. The browser uploads and downloads files directly,
++through links that the Worker signs and that expire after five minutes, so the
++storage keys never leave the Worker. Only signed-in all-plant sessions can use
++it. Storing a file does not import it, and nothing on the Windows host changes.
++
++1. Create a **private** bucket. Its key needs both read and write access.
++2. Put only these settings in a `.env` file that is not in Git:
++
++   ```text
++   AWS_ENDPOINT_URL_S3="https://your-branch-id.storage.c-1.us-east-2.aws.neon.tech"
++   AWS_REGION="us-east-2"
++   AWS_ACCESS_KEY_ID="..."
++   AWS_SECRET_ACCESS_KEY="..."
++   S3_BUCKET="your-bucket-name"
++   ```
++
++   Then upload them as Worker secrets from the repository root:
++
++   ```bash
++   npx wrangler secret bulk path/to/.env
++   ```
++
++3. The bucket must accept uploads from web pages. That takes a CORS rule for the
++   public hostname (or `*`) with method `PUT` and header `content-type`. Buckets
++   made with the Neon CLI (`neon buckets create NAME`) already have one.
++
++| Message on the page | What to fix |
++| --- | --- |
++| `Missing: ...` | Add the named secrets. |
++| `InvalidAccessKeyId`, `SignatureDoesNotMatch` | The key was revoked or copied incorrectly. |
++| `AccessDenied` | The key does not have both read and write access. |
++| `NoSuchBucket` | `S3_BUCKET` does not match an existing bucket. |
++| `Could not reach file storage` | Check the CORS rule in step 3. |
++| Cloudflare `Error 1102` | The first storage request after a quiet period can need more than the 10 ms of CPU time that Workers Free allows. Cloudflare tolerates occasional overruns; if it persists, use Workers Paid. |
++
+ ## 5. Verify and troubleshoot
+ 
+ After account configuration and explicit deployment approval, deploy and check:
+diff --git a/fifo_billing_system/react/src/api.js b/fifo_billing_system/react/src/api.js
+index b14b4dc..e617a2f 100644
+--- a/fifo_billing_system/react/src/api.js
++++ b/fifo_billing_system/react/src/api.js
+@@ -10,6 +10,21 @@ export async function api(path, options) {
+   if (!response.ok || body.ok === false) throw new Error(body.error || `Request failed (${response.status}).`);
+   return body;
+ }
++// Sends a file straight to the storage bucket, using a short-lived link signed by the Worker.
++export async function storeFile(file) {
++  const { url } = await api('/api/storage/upload-link', {
++    method: 'POST',
++    headers: { 'content-type': 'application/json' },
++    body: JSON.stringify({ name: file.name }),
++  });
++  let response;
++  try {
++    response = await fetch(url, { method: 'PUT', body: file });
++  } catch {
++    throw new Error('Could not reach file storage. Check your connection and the CORS rule on the bucket.');
++  }
++  if (!response.ok) throw new Error(`File storage refused the upload (${response.status}).`);
++}
+ export function number(value) {
+   return new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 }).format(Number(value) || 0);
+ }
+diff --git a/fifo_billing_system/react/src/api.test.js b/fifo_billing_system/react/src/api.test.js
+index ab95412..b95ac6b 100644
+--- a/fifo_billing_system/react/src/api.test.js
++++ b/fifo_billing_system/react/src/api.test.js
+@@ -1,6 +1,6 @@
+ import test from 'node:test';
+ import assert from 'node:assert/strict';
+-import { api, number } from './api.js';
++import { api, number, storeFile } from './api.js';
+ 
+ test('formats values without inventing data', () => { assert.equal(number(1234567), '12,34,567'); assert.equal(number(null), '0'); });
+ test('surfaces server error', async () => {
+@@ -13,3 +13,17 @@ test('explains when Flask backend is unavailable', async () => {
+   globalThis.fetch = async () => new Response('Origin is not configured correctly.', { status: 503, headers: { 'content-type': 'text/plain' } });
+   try { await assert.rejects(api('/api/react/dashboard'), /Backend unavailable \(503\)/); } finally { globalThis.fetch = previous; }
+ });
++test('stores a file through its signed link and explains storage failures', async () => {
++  const previous = globalThis.fetch, file = new File(['a,b'], 'Invoice.csv');
++  let answer;
++  globalThis.fetch = async (url, options) => {
++    if (url === '/api/storage/upload-link') { assert.equal(options.body, '{"name":"Invoice.csv"}'); return Response.json({ ok: true, url: 'https://storage.example/signed' }); }
++    assert.deepEqual([url, options], ['https://storage.example/signed', { method: 'PUT', body: file }]);
++    return answer();
++  };
++  try {
++    answer = () => new Response(null, { status: 200 }); await storeFile(file);
++    answer = () => new Response(null, { status: 403 }); await assert.rejects(storeFile(file), /refused the upload \(403\)/);
++    answer = () => { throw new TypeError('Failed to fetch'); }; await assert.rejects(storeFile(file), /Could not reach file storage/);
++  } finally { globalThis.fetch = previous; }
++});
+diff --git a/fifo_billing_system/react/src/main.jsx b/fifo_billing_system/react/src/main.jsx
+index b6d16fb..6326c35 100644
+--- a/fifo_billing_system/react/src/main.jsx
++++ b/fifo_billing_system/react/src/main.jsx
+@@ -1,7 +1,7 @@
+ import React, { useCallback, useEffect, useMemo, useState } from 'react';
+ import { createRoot } from 'react-dom/client';
+-import { Activity, ArrowDownLeft, ArrowRight, ArrowUpRight, BarChart3, Bell, Boxes, CalendarDays, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, ClipboardList, Clock3, Download, FileBarChart, FileClock, FileSpreadsheet, FileText, Globe2, LayoutDashboard, Layers3, ListFilter, LoaderCircle, LogIn, Menu, MoreHorizontal, PackageCheck, RefreshCw, Search, Settings2, ShieldCheck, Sparkles, Truck, UploadCloud, X } from 'lucide-react';
+-import { api, number } from './api';
++import { Activity, ArrowDownLeft, ArrowRight, ArrowUpRight, BarChart3, Bell, Boxes, CalendarDays, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, ClipboardList, Clock3, Download, FileBarChart, FileClock, FileSpreadsheet, FileText, FolderOpen, Globe2, LayoutDashboard, Layers3, ListFilter, LoaderCircle, LogIn, Menu, MoreHorizontal, PackageCheck, RefreshCw, Search, Settings2, ShieldCheck, Sparkles, Truck, UploadCloud, X } from 'lucide-react';
++import { api, number, storeFile } from './api';
+ import './styles.css';
+ 
+ const reports = [
+@@ -10,7 +10,7 @@ const reports = [
+   ['pending-po-detail', 'Pending PO Detail'], ['plant-wise', 'Plant-wise Pending'], ['material-group', 'Material Group'], ['dispatch-billing-status', 'Dispatch Billing'],
+ ];
+ const nav = [
+-  {label:'WORKSPACE',items:[['dashboard','Overview',LayoutDashboard],['import','Import Center',UploadCloud],['report:po-pending','Reports',FileBarChart]]},
++  {label:'WORKSPACE',items:[['dashboard','Overview',LayoutDashboard],['import','Import Center',UploadCloud],['files','File Storage',FolderOpen],['report:po-pending','Reports',FileBarChart]]},
+   {label:'INTELLIGENCE',items:[['classic:/global-dashboard','Global Dashboard',Globe2],['classic:/global-bi-live','Live Business Intelligence',Activity],['classic:/global-bi-demo','Demo Dashboard',Sparkles]]},
+   {label:'MANAGEMENT',items:[['classic:/actions','Actions',Layers3],['classic:/logs','Import Logs',FileClock],['classic:/settings','Settings',Settings2]]},
+ ];
+@@ -27,7 +27,7 @@ function App(){
+   const navigate=useCallback((p)=>{window.location.hash=encodeURIComponent(p);setPage(p);setMobile(false);window.scrollTo(0,0);},[]);
+   useEffect(()=>{const fn=()=>setPage(readPage());window.addEventListener('hashchange',fn);return()=>window.removeEventListener('hashchange',fn)},[]);
+   useEffect(()=>{let current=true;setLoading(true);api(`/api/react/dashboard?range=${range}`).then(d=>{if(current){setData(d);setError('')}}).catch(e=>{if(current)setError(e.message)}).finally(()=>{if(current)setLoading(false)});return()=>{current=false}},[range,refresh]);
+-  const title=page==='dashboard'?'Overview':page==='import'?'Import Center':page.startsWith('report:')?'Reports':classicTitles[page.slice(8)]||'Workspace';
++  const title=page==='dashboard'?'Overview':page==='import'?'Import Center':page==='files'?'File Storage':page.startsWith('report:')?'Reports':classicTitles[page.slice(8)]||'Workspace';
+   return <div className="app-shell">
+     {mobile&&<button className="scrim" aria-label="Close navigation" onClick={()=>setMobile(false)}/>}
+     <aside className={`sidebar ${mobile?'sidebar-open':''}`}>
+@@ -42,6 +42,7 @@ function App(){
+         {error && <div className="alert"><span>{error}</span>{error.toLowerCase().includes('sign in')&&<a href="/login?next=/">Sign in <ArrowUpRight size={14}/></a>}<button onClick={()=>setRefresh(x=>x+1)}>Retry</button></div>}
+         {page==='dashboard'&&<Dashboard data={data} loading={loading} range={range} setRange={setRange} navigate={navigate}/>}
+         {page==='import'&&<ImportCenter data={data} onComplete={()=>setRefresh(x=>x+1)}/>}
++        {page==='files'&&<FileStorage data={data} loading={loading}/>}
+         {page.startsWith('report:')&&<Reports name={page.slice(7)} navigate={navigate}/>}
+         {page.startsWith('classic:')&&<Classic title={title} path={page.slice(8)}/>}
+       </div>
+@@ -80,6 +81,20 @@ function ImportCenter({data,onComplete}){
+  <div className="import-layout"><section className="panel upload-panel"><div className="panel-heading"><div><div className="section-kicker">UPLOAD & IMPORT</div><h2>Import your files</h2><p>Upload your schedule or ERP invoice file to get started.</p></div><span className="metric-icon sage"><UploadCloud size={19}/></span></div><form onSubmit={upload}><label className="field-label" htmlFor="file-type">FILE TYPE</label><select className="field-select" id="file-type" value={type} onChange={e=>setType(e.target.value)} disabled={!allowed}><option value="auto">Auto detect</option><option value="schedule">Schedule</option><option value="invoice">Invoice / billing</option></select><label className={`drop-zone ${drag?'dragging':''} ${!allowed?'disabled':''}`} onDragOver={e=>{e.preventDefault();setDrag(true)}} onDragLeave={()=>setDrag(false)} onDrop={e=>{e.preventDefault();setDrag(false);if(allowed)setFiles(Array.from(e.dataTransfer.files))}}><input type="file" accept=".csv,.xlsx,.xls,.xlsm" multiple disabled={!allowed} onChange={e=>setFiles(Array.from(e.target.files))}/><span className="upload-icon"><UploadCloud size={23}/></span><strong>Drag & drop your files here</strong><span>or <b>browse files</b> from your computer</span><small>CSV, XLSX, XLSM or XLS files</small></label>{files.length>0&&<div className="selected-files">{files.map((f,i)=><div key={i}><FileSpreadsheet size={16}/><span>{f.name}</span><small>{(f.size/1024).toFixed(1)} KB</small></div>)}</div>}<button className="button button-primary upload-submit" disabled={!files.length||!allowed||Boolean(busy)}>{busy==='upload'?<LoaderCircle className="spin" size={16}/>:<UploadCloud size={16}/>} {busy==='upload'?'Importing…':'Import selected files'}</button></form><div className="safe-note"><ShieldCheck size={17}/><span>Files are processed by your existing FIFO billing engine.</span></div></section>
+  <div className="import-right"><section className="panel"><div className="panel-heading"><div><div className="section-kicker">QUICK ACTIONS</div><h2>Keep things moving</h2><p>Run common billing operations.</p></div></div><button className="action-row" onClick={()=>action('inbox')} disabled={!allowed||Boolean(busy)}><span className="action-icon sage"><UploadCloud size={18}/></span><span><strong>Process inbox</strong><small>Import files from the server folder</small></span>{busy==='inbox'?<LoaderCircle className="spin" size={16}/>:<ArrowRight size={17}/>}</button><button className="action-row" onClick={()=>action('allocate')} disabled={!allowed||Boolean(busy)}><span className="action-icon sand"><RefreshCw size={18}/></span><span><strong>Refresh allocation</strong><small>Recalculate FIFO matching</small></span>{busy==='allocate'?<LoaderCircle className="spin" size={16}/>:<ArrowRight size={17}/>}</button></section><section className="panel status-panel"><div className="panel-heading"><div><div className="section-kicker">IMPORT STATUS</div><h2>Your latest files</h2><p>Last imports recorded by the system.</p></div></div><div className="status-item"><span className="file-mini"><FileSpreadsheet size={16}/></span><div><strong>Schedule</strong><small>{status.last_schedule?.file_name||'No file imported yet'}</small></div><span className="tag">{status.last_schedule?.status||'—'}</span></div><div className="status-item"><span className="file-mini peach"><FileText size={16}/></span><div><strong>Invoices</strong><small>{status.last_invoice?.file_name||'No file imported yet'}</small></div><span className="tag">{status.last_invoice?.status||'—'}</span></div><div className="status-foot"><span>Last import</span><strong>{status.last_import_at||'Not available'}</strong></div></section></div></div></>
+ }
++const fileSize=bytes=>bytes<1024?`${bytes} B`:bytes<1048576?`${(bytes/1024).toFixed(1)} KB`:`${(bytes/1048576).toFixed(1)} MB`;
++function FileStorage({data,loading}){
++ const [stored,setStored]=useState(null),[files,setFiles]=useState([]),[busy,setBusy]=useState(false),[message,setMessage]=useState(null),[drag,setDrag]=useState(false);
++ const allowed=Boolean(data?.session?.can_mutate);
++ const load=useCallback(()=>api('/api/storage/files').then(setStored).catch(err=>{setStored(false);setMessage({error:true,text:err.message})}),[]);
++ useEffect(()=>{if(allowed)load()},[allowed,load]);
++ async function upload(e){e.preventDefault();if(!files.length||!allowed||busy)return;const form=e.target;setBusy(true);setMessage(null);const failed=[];for(const file of files){try{await storeFile(file)}catch(err){failed.push({file,text:`${file.name}: ${err.message}`})}}const done=files.length-failed.length;setMessage(failed.length?{error:true,text:failed.map(f=>f.text).join(' · ')}:{text:`${done} ${done===1?'file':'files'} stored.`});setFiles(failed.map(f=>f.file));form.reset();await load();setBusy(false)}
++ async function download(key){setMessage(null);try{const r=await api(`/api/storage/download-link?key=${encodeURIComponent(key)}`);window.location.assign(r.url)}catch(err){setMessage({error:true,text:err.message})}}
++ return <><PageHeading eyebrow="FILE OPERATIONS" title="File Storage" description="Keep copies of your billing files online and download them any time."><button className="button button-light" onClick={()=>{setMessage(null);load()}} disabled={!allowed||busy}><RefreshCw size={16}/> Refresh list</button></PageHeading>
++ {data&&!allowed&&<div className="alert"><span>File storage is available to an administrator or all-plant session.</span></div>}
++ {message&&<div className={`notice ${message.error?'notice-error':''}`}><span>{message.text}</span><button aria-label="Dismiss message" onClick={()=>setMessage(null)}><X size={16}/></button></div>}
++ <div className="import-layout"><section className="panel upload-panel"><div className="panel-heading"><div><div className="section-kicker">STORED FILES</div><h2>Your files</h2><p>{stored?.total?`Showing ${number(stored.files.length)} of ${number(stored.total)}, newest first`:'Newest first'}</p></div></div><div className="activity-list file-list">{(stored?.files||[]).map(f=><div className="activity-row" key={f.key}><span className="activity-icon"><FileSpreadsheet size={16}/></span><div><strong>{f.name}</strong><small>{fileSize(f.size)} · {new Date(f.modified).toLocaleString('en-IN',{dateStyle:'medium',timeStyle:'short'})}</small></div><button className="button button-light" aria-label={`Download ${f.name}`} onClick={()=>download(f.key)}><Download size={14}/> Download</button></div>)}{(allowed?stored===null:!data&&loading)?<div className="table-loading"><LoaderCircle className="spin" size={22}/> Loading files…</div>:!allowed?<Empty icon={FolderOpen} title="Files not available" text="Sign in with an all-plant session to see stored files."/>:!stored?<Empty icon={FolderOpen} title="Files could not be loaded" text="Use Refresh list to try again."/>:!stored.files.length&&<Empty icon={FolderOpen} title="No stored files" text="Files you store will appear here."/>}</div></section>
++ <section className="panel upload-panel"><div className="panel-heading"><div><div className="section-kicker">ADD FILES</div><h2>Store new files</h2><p>Each upload is kept separately, so nothing is overwritten.</p></div><span className="metric-icon sage"><UploadCloud size={19}/></span></div><form onSubmit={upload}><label className={`drop-zone ${drag?'dragging':''} ${!allowed?'disabled':''}`} onDragOver={e=>{e.preventDefault();setDrag(true)}} onDragLeave={()=>setDrag(false)} onDrop={e=>{e.preventDefault();setDrag(false);if(allowed)setFiles(Array.from(e.dataTransfer.files))}}><input type="file" accept=".csv,.xlsx,.xls,.xlsm" multiple disabled={!allowed} onChange={e=>setFiles(Array.from(e.target.files))}/><span className="upload-icon"><UploadCloud size={23}/></span><strong>Drag & drop your files here</strong><span>or <b>browse files</b> from your computer</span><small>CSV, XLSX, XLSM or XLS files</small></label>{files.length>0&&<div className="selected-files">{files.map((f,i)=><div key={i}><FileSpreadsheet size={16}/><span>{f.name}</span><small>{fileSize(f.size)}</small></div>)}</div>}<button className="button button-primary upload-submit" disabled={!files.length||!allowed||busy}>{busy?<LoaderCircle className="spin" size={16}/>:<UploadCloud size={16}/>} {busy?'Storing…':'Store selected files'}</button></form><div className="safe-note"><ShieldCheck size={17}/><span>Stored files are not imported. Use Import Center to add them to billing.</span></div></section></div></>
++}
+ const columns={
+  'po-pending':[['party_name','Party name'],['po_no','PO number'],['item_code','Item code'],['description','Description'],['scheduled_qty','Scheduled'],['billed_qty','Billed'],['pending_qty','Pending'],['status','Status']],
+  'po-all':[['party_name','Party name'],['po_no','PO number'],['item_code','Item code'],['description','Description'],['scheduled_qty','Scheduled'],['billed_qty','Billed'],['pending_qty','Pending'],['status','Status']],
+diff --git a/fifo_billing_system/react/src/styles.css b/fifo_billing_system/react/src/styles.css
+index 6eeae29..0c1e0be 100644
+--- a/fifo_billing_system/react/src/styles.css
++++ b/fifo_billing_system/react/src/styles.css
+@@ -1,3 +1,3 @@
+ @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap');
+-:root{font-family:'DM Sans',system-ui,-apple-system,sans-serif;color:#263b30;background:#f5f6f1;font-synthesis:none;--ink:#263b30;--muted:#869087;--green:#285d43;--line:#e9ede6}*{box-sizing:border-box}body{margin:0}button,input,select{font:inherit}button,a{ -webkit-tap-highlight-color:transparent}button{cursor:pointer}button:disabled{cursor:not-allowed;opacity:.48}a{color:inherit;text-decoration:none}.app-shell{min-height:100vh;display:flex}.sidebar{position:fixed;inset:0 auto 0 0;width:250px;background:#21382d;color:#c2d0c3;display:flex;flex-direction:column;z-index:20}.brand{height:88px;display:flex;gap:11px;align-items:center;padding:0 24px;border-bottom:1px solid rgba(255,255,255,.07)}.brand-mark{width:37px;height:37px;border-radius:11px;background:#d5e1c1;color:#244433;display:grid;place-items:center}.brand strong{display:block;font-family:Manrope,sans-serif;font-size:14px;letter-spacing:1.3px;color:#f9fbf4;font-weight:800}.brand strong span{color:#90ad87}.brand small{display:block;font-size:8px;letter-spacing:1.35px;color:#91a697;margin-top:4px;font-weight:700}.workspace{display:flex;align-items:center;gap:10px;margin:20px 16px 7px;padding:11px;border:1px solid rgba(255,255,255,.11);border-radius:9px;background:rgba(255,255,255,.035)}.workspace-icon{width:32px;height:32px;display:grid;place-items:center;border-radius:7px;background:#47604b;color:#dbebd5}.workspace div:nth-child(2){flex:1}.workspace strong,.profile strong{display:block;font-size:11.5px;color:#f3f7ed}.workspace small,.profile small{display:block;font-size:10px;color:#94a89a;margin-top:3px}.navigation{padding:0 12px;overflow:auto;flex:1}.nav-group{margin-top:25px}.group-label{font-size:9px;letter-spacing:1.15px;font-weight:700;color:#809688;margin:0 10px 10px}.nav-item{height:40px;display:flex;align-items:center;gap:12px;width:100%;padding:0 11px;color:#aabdad;border:0;background:transparent;border-radius:7px;text-align:left;font-size:12px;font-weight:500;margin:2px 0}.nav-item span{flex:1}.nav-item:hover{background:rgba(255,255,255,.06);color:#fff}.nav-item.active{background:#d7e2ca;color:#284a36;font-weight:700}.nav-item em{font-style:normal;font-size:8px;letter-spacing:.5px;color:#b5cbb0;background:rgba(255,255,255,.1);border-radius:4px;padding:3px 5px}.sidebar-foot{padding:12px 15px 18px}.sidebar-help{display:flex;gap:9px;border:1px solid rgba(255,255,255,.1);padding:12px 10px;border-radius:8px;background:rgba(255,255,255,.035);align-items:flex-start}.sidebar-help>svg{color:#b6caa9;flex-shrink:0}.sidebar-help div{flex:1}.sidebar-help strong{font-size:10.5px;color:#eef5e9}.sidebar-help small{display:block;font-size:9px;color:#9eb2a1;line-height:1.4;margin-top:3px}.profile{display:flex;align-items:center;gap:10px;margin-top:17px;padding:0 2px}.profile>div:nth-child(2){flex:1}.avatar,.top-avatar{width:34px;height:34px;background:#d3bda0;color:#4a4a36;border-radius:50%;display:grid;place-items:center;font-weight:800;font-size:12px}.main{width:calc(100% - 250px);margin-left:250px;min-height:100vh;display:flex;flex-direction:column}.topbar{height:72px;background:#fff;border-bottom:1px solid #edf0e9;display:flex;align-items:center;justify-content:space-between;padding:0 38px}.breadcrumbs{display:flex;align-items:center;gap:9px;font-size:11px;color:#9aa49b}.breadcrumbs strong{font-weight:700;color:#48594d}.top-actions{display:flex;align-items:center;gap:16px}.live-pill{display:flex;gap:7px;align-items:center;color:#758b78;font-size:9px;font-weight:700;letter-spacing:.75px}.live-pill span,.last-updated span,.footer i{width:6px;height:6px;border-radius:50%;background:#78aa78;display:inline-block}.icon-button{border:0;background:transparent;color:#718077;display:grid;place-items:center;padding:3px}.top-avatar{width:32px;height:32px;font-size:11px}.content{width:100%;max-width:1800px;margin:0 auto;padding:37px 39px 45px;flex:1}.page-heading{display:flex;justify-content:space-between;align-items:flex-end;gap:20px;margin-bottom:30px}.eyebrow,.section-kicker{color:#849489;font-size:9px;font-weight:800;letter-spacing:1.3px}.eyebrow{display:flex;align-items:center;gap:7px;color:#829783}.eyebrow span{width:7px;height:7px;border-radius:2px;background:#94b28b}.page-heading h1{font-family:Manrope,sans-serif;font-size:29px;line-height:1.2;letter-spacing:-1.3px;margin:9px 0 7px;color:#263b30;font-weight:800}.page-heading p,.panel-heading p,.report-toolbar p{margin:0;color:#909b91;font-size:12px;line-height:1.5}.heading-actions{display:flex;gap:9px}.button{border-radius:7px;padding:10px 14px;display:inline-flex;align-items:center;justify-content:center;gap:8px;font-size:11px;font-weight:700;white-space:nowrap;min-height:39px}.button-light{background:#fff;color:#405448;border:1px solid #dfe7de}.button-light:hover{background:#f7faf5}.button-primary{background:#315f46;color:white;border:1px solid #315f46;box-shadow:0 3px 6px #2d553d18}.button-primary:hover{background:#254e39}.overview-bar{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}.overview-bar>div:first-child{display:flex;align-items:center;gap:9px}.overview-icon{width:29px;height:29px;border:1px solid #dde7d9;border-radius:8px;color:#729172;background:#f0f5eb;display:grid;place-items:center}.overview-bar strong{font-size:12px;display:block}.overview-bar small{display:block;font-size:10px;color:#9ba69b;margin-top:3px}.last-updated{display:flex;align-items:center;gap:6px;font-size:10px;color:#98a399}.metrics-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:17px}.metric-card{min-height:149px;text-align:left;background:#fff;border:1px solid #ebefe8;border-radius:10px;padding:17px 18px;box-shadow:0 4px 16px rgba(42,63,44,.025);color:var(--ink);transition:transform .18s,border-color .18s}.metric-card:hover{transform:translateY(-2px);border-color:#cbdcc7}.metric-top{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:13px}.metric-icon,.action-icon{height:35px;width:35px;border-radius:9px;display:grid;place-items:center}.sage{background:#e8f0e5;color:#628664}.sand{background:#f3eee4;color:#aa936e}.mint{background:#e5f1e9;color:#59966f}.peach{background:#faeee7;color:#bd886f}.card-arrow{color:#b8c2b8}.metric-label{display:block;color:#8c998e;font-size:10.5px;font-weight:600}.metric-card>strong{display:block;font-family:Manrope,sans-serif;font-size:25px;letter-spacing:-1px;margin-top:5px;color:#263a2e}.metric-sub{display:block;color:#a0aba0;font-size:10px;margin-top:4px}.dashboard-grid{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(280px,1fr);gap:16px}.panel{background:#fff;border:1px solid #e9eee7;border-radius:10px;box-shadow:0 4px 16px rgba(42,63,44,.025);min-width:0}.chart-panel,.allocation-panel,.activity-panel{padding:20px}.panel-heading{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}.panel-heading h2,.report-toolbar h2{font-family:Manrope,sans-serif;font-size:15px;letter-spacing:-.35px;margin:6px 0 3px;color:#2b3e32}.range-select,.report-select{display:flex;align-items:center;gap:7px;border:1px solid #e8eee6;border-radius:6px;padding:8px 9px;color:#7b897d;background:#fff}.range-select select,.report-select select{appearance:none;border:0;outline:0;color:#637467;background:transparent;font-size:10px;font-weight:600;cursor:pointer}.chart-legend{display:flex;align-items:center;gap:15px;margin-top:24px;color:#89978a;font-size:10px}.chart-legend span,.allocation-list span{display:inline-flex;align-items:center;gap:6px}.chart-legend i,.allocation-list i{display:inline-block;width:7px;height:7px;border-radius:50%}.legend-scheduled{background:#a8c4a0}.legend-billed{background:#4d8562}.legend-pending{background:#d8e5d2}.legend-alert{background:#d59a80}.chart-legend small{margin-left:auto;color:#abb4ab;font-size:9px}.chart-wrap{height:224px;margin-top:12px}.chart-wrap svg{height:190px;width:100%;overflow:visible}.gridline{stroke:#edf1eb;stroke-width:1;stroke-dasharray:3 4}.scheduled-line,.billed-line{fill:none;stroke-linejoin:round;stroke-linecap:round;stroke-width:2.5;vector-effect:non-scaling-stroke}.scheduled-line{stroke:#a8c4a0}.billed-line{stroke:#4d8562}.chart-labels{display:flex;justify-content:space-between;color:#a6b0a6;font-size:9px;margin:0 20px}.chart-empty{height:222px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:#a9b7aa;font-size:11px}.chart-empty strong{color:#738579;font-size:12px}.chart-empty span{font-size:10px}.plain-icon{border:0;background:transparent;color:#a3b0a4;padding:2px}.donut-wrap{display:flex;justify-content:center;margin:21px 0 16px}.donut{width:132px;height:132px;border-radius:50%;background:conic-gradient(#61956d var(--percent),#eaf0e7 0);padding:13px}.donut>div{width:100%;height:100%;border-radius:50%;background:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center}.donut strong{font-family:Manrope,sans-serif;font-size:27px;color:#31483a;letter-spacing:-1px}.donut strong small{font-size:14px}.donut span{color:#9ba99c;font-size:10px;margin-top:2px}.allocation-list{display:grid;gap:12px;padding:2px 0}.allocation-list>div{display:flex;justify-content:space-between;align-items:center;font-size:10px;color:#89978a}.allocation-list strong{font-size:11px;color:#405448}.text-link{border:0;background:transparent;color:#507c58;font-size:10.5px;font-weight:700;display:inline-flex;align-items:center;gap:7px;padding:0}.allocation-link{border-top:1px solid #eef2eb;width:100%;justify-content:space-between;padding-top:14px;margin-top:14px}.billing-panel{overflow:hidden}.billing-panel .panel-heading{padding:21px 20px 18px}.compact{align-items:center}.table-scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:10.5px;text-align:left;white-space:nowrap}th{padding:11px 17px;background:#f9fbf8;color:#9ba99d;font-size:8.5px;letter-spacing:.65px;font-weight:700}td{border-top:1px solid #f1f3f0;padding:12px 17px;color:#536459}td:first-child{font-weight:700;color:#3a5042}.invoice-id{display:inline-flex;align-items:center;gap:8px}.file-mini{width:29px;height:29px;display:inline-grid;place-items:center;border-radius:7px;background:#edf3ea;color:#7a9a77;flex-shrink:0}.muted{color:#9ca99e}.status{display:inline-flex;align-items:center;gap:5px;color:#689570;background:#edf6ed;border-radius:20px;padding:5px 8px;font-size:9px;font-weight:700}.status i{width:5px;height:5px;border-radius:50%;background:#7eaf84}.status-pending{color:#be8a65;background:#faf2e9}.status-pending i{background:#d5a77e}.empty{display:flex;flex-direction:column;align-items:center;text-align:center;padding:32px 15px;color:#9daaa0}.empty>span{height:38px;width:38px;border-radius:12px;display:grid;place-items:center;background:#f2f6ef;color:#9ab198;margin-bottom:9px}.empty strong{font-size:11px;color:#728276}.empty p{font-size:10px;margin:5px 0 0;color:#a2aea4}.activity-list{min-height:175px}.activity-row{display:flex;gap:10px;padding:15px 0;border-bottom:1px solid #f1f3ef;align-items:flex-start}.activity-icon{width:30px;height:30px;background:#eef5eb;color:#7b9e78;border-radius:8px;display:grid;place-items:center;flex-shrink:0}.activity-row>div{flex:1;min-width:0}.activity-row strong,.activity-row small,.activity-row em{display:block}.activity-row strong{font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.activity-row small{font-size:9px;color:#9ca89e;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:4px}.activity-row em{font-size:9px;color:#b1bab1;font-style:normal;margin-top:5px}.activity-status,.tag{font-size:9px;color:#75977b;background:#eef6ed;padding:4px 7px;border-radius:5px}.activity-link{margin-top:15px}.footer{border-top:1px solid #e8ede6;margin:0 39px;padding:18px 0;display:flex;justify-content:space-between;gap:10px;font-size:9px;color:#a2ada3}.footer b{padding:0 4px;color:#c8d0c7}.footer i{margin-right:5px}.mobile-menu,.mobile-close{display:none}.alert,.notice{display:flex;align-items:center;gap:10px;background:#fff5ed;border:1px solid #f1d8c5;color:#946c51;padding:12px 14px;border-radius:8px;margin-bottom:18px;font-size:11px}.alert span,.notice span{flex:1}.alert a{font-weight:700;display:flex;align-items:center;gap:4px}.alert button,.notice button{border:0;background:transparent;color:inherit;font-size:11px;font-weight:700}.notice{background:#eef7ec;border-color:#d6e8d1;color:#527e58}.notice-error{background:#fff3ee;border-color:#f2d9cd;color:#aa715f}.import-layout{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(290px,1fr);gap:16px}.upload-panel,.import-right .panel{padding:23px}.import-right{display:grid;gap:16px;align-content:start}.field-label{font-size:9px;letter-spacing:.8px;font-weight:800;color:#849489;display:block;margin:24px 0 8px}.field-select{width:100%;border:1px solid #e1e9df;border-radius:7px;background:white;color:#4c5f52;padding:11px;font-size:11px;outline-color:#88ad88}.drop-zone{margin-top:18px;min-height:210px;border:1.5px dashed #ccdccc;border-radius:9px;background:#fafcf9;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:7px;cursor:pointer;color:#96a699}.drop-zone.dragging{border-color:#648b68;background:#eef6ec}.drop-zone.disabled{opacity:.6;cursor:not-allowed}.drop-zone input{position:absolute;opacity:0;width:1px;height:1px}.upload-icon{width:49px;height:49px;display:grid;place-items:center;border-radius:14px;background:#eaf2e7;color:#749773;margin-bottom:4px}.drop-zone strong{font-size:12px;color:#536a58}.drop-zone span{font-size:11px}.drop-zone b{color:#5b8d61}.drop-zone small{font-size:9px;margin-top:4px;color:#b2bcb1}.upload-submit{width:100%;margin-top:16px}.selected-files{margin-top:12px}.selected-files>div{display:flex;align-items:center;gap:8px;padding:8px;color:#67836c;font-size:11px}.selected-files span{flex:1}.selected-files small{color:#a1aea2}.safe-note{margin-top:18px;padding-top:16px;border-top:1px solid #eef2eb;display:flex;align-items:center;gap:8px;color:#9ba99d;font-size:10px}.safe-note svg{color:#8ba887}.action-row{width:100%;display:flex;align-items:center;text-align:left;gap:12px;border:1px solid #edf1eb;border-radius:8px;background:#fff;padding:12px;margin-top:13px;color:#9eada0}.action-row>span:nth-child(2){flex:1}.action-row strong,.action-row small,.status-item strong,.status-item small{display:block}.action-row strong,.status-item strong{font-size:11px;color:#465b4d}.action-row small,.status-item small{font-size:10px;color:#a0ada1;margin-top:4px}.status-item{display:flex;align-items:center;gap:10px;border-bottom:1px solid #f0f3ee;padding:15px 0}.status-item>div{flex:1;min-width:0}.status-item small{overflow:hidden;text-overflow:ellipsis}.status-foot{display:flex;justify-content:space-between;font-size:10px;color:#9ba89c;margin-top:16px}.status-foot strong{color:#607465}.report-panel{overflow:hidden}.report-toolbar{display:flex;justify-content:space-between;align-items:flex-end;gap:15px;padding:22px}.report-controls{display:flex;gap:8px}.search-field{display:flex;align-items:center;gap:7px;border:1px solid #e6ece4;border-radius:6px;padding:8px 10px;color:#9dac9f}.search-field input{border:0;outline:0;width:140px;color:#56685a;font-size:10px}.report-select select{max-width:145px}.report-warning{background:#fff8ed;padding:10px 20px;font-size:10px;color:#a18157}.report-warning a{text-decoration:underline}.table-footer{display:flex;justify-content:space-between;align-items:center;padding:15px 19px;border-top:1px solid #eef2eb;font-size:10px;color:#9aa89b}.table-footer div{display:flex;align-items:center;gap:10px}.table-footer button{border:1px solid #e7ede5;border-radius:5px;background:white;color:#7d8d80;display:grid;place-items:center;width:27px;height:27px}.table-loading{height:180px;display:flex;align-items:center;justify-content:center;gap:9px;color:#94a494;font-size:11px}.spin{animation:spin 1s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}.classic-note{display:flex;gap:8px;align-items:center;padding:12px 15px;background:#eef4e9;color:#6b8c6c;border:1px solid #dfeadb;border-radius:7px;font-size:10px;margin-bottom:14px}.classic-frame{height:calc(100vh - 230px);min-height:600px;border:1px solid #e6ece4;border-radius:9px;overflow:hidden;background:white}.classic-frame iframe{border:0;width:100%;height:100%}.scrim{display:none}
++:root{font-family:'DM Sans',system-ui,-apple-system,sans-serif;color:#263b30;background:#f5f6f1;font-synthesis:none;--ink:#263b30;--muted:#869087;--green:#285d43;--line:#e9ede6}*{box-sizing:border-box}body{margin:0}button,input,select{font:inherit}button,a{ -webkit-tap-highlight-color:transparent}button{cursor:pointer}button:disabled{cursor:not-allowed;opacity:.48}a{color:inherit;text-decoration:none}.app-shell{min-height:100vh;display:flex}.sidebar{position:fixed;inset:0 auto 0 0;width:250px;background:#21382d;color:#c2d0c3;display:flex;flex-direction:column;z-index:20}.brand{height:88px;display:flex;gap:11px;align-items:center;padding:0 24px;border-bottom:1px solid rgba(255,255,255,.07)}.brand-mark{width:37px;height:37px;border-radius:11px;background:#d5e1c1;color:#244433;display:grid;place-items:center}.brand strong{display:block;font-family:Manrope,sans-serif;font-size:14px;letter-spacing:1.3px;color:#f9fbf4;font-weight:800}.brand strong span{color:#90ad87}.brand small{display:block;font-size:8px;letter-spacing:1.35px;color:#91a697;margin-top:4px;font-weight:700}.workspace{display:flex;align-items:center;gap:10px;margin:20px 16px 7px;padding:11px;border:1px solid rgba(255,255,255,.11);border-radius:9px;background:rgba(255,255,255,.035)}.workspace-icon{width:32px;height:32px;display:grid;place-items:center;border-radius:7px;background:#47604b;color:#dbebd5}.workspace div:nth-child(2){flex:1}.workspace strong,.profile strong{display:block;font-size:11.5px;color:#f3f7ed}.workspace small,.profile small{display:block;font-size:10px;color:#94a89a;margin-top:3px}.navigation{padding:0 12px;overflow:auto;flex:1}.nav-group{margin-top:25px}.group-label{font-size:9px;letter-spacing:1.15px;font-weight:700;color:#809688;margin:0 10px 10px}.nav-item{height:40px;display:flex;align-items:center;gap:12px;width:100%;padding:0 11px;color:#aabdad;border:0;background:transparent;border-radius:7px;text-align:left;font-size:12px;font-weight:500;margin:2px 0}.nav-item span{flex:1}.nav-item:hover{background:rgba(255,255,255,.06);color:#fff}.nav-item.active{background:#d7e2ca;color:#284a36;font-weight:700}.nav-item em{font-style:normal;font-size:8px;letter-spacing:.5px;color:#b5cbb0;background:rgba(255,255,255,.1);border-radius:4px;padding:3px 5px}.sidebar-foot{padding:12px 15px 18px}.sidebar-help{display:flex;gap:9px;border:1px solid rgba(255,255,255,.1);padding:12px 10px;border-radius:8px;background:rgba(255,255,255,.035);align-items:flex-start}.sidebar-help>svg{color:#b6caa9;flex-shrink:0}.sidebar-help div{flex:1}.sidebar-help strong{font-size:10.5px;color:#eef5e9}.sidebar-help small{display:block;font-size:9px;color:#9eb2a1;line-height:1.4;margin-top:3px}.profile{display:flex;align-items:center;gap:10px;margin-top:17px;padding:0 2px}.profile>div:nth-child(2){flex:1}.avatar,.top-avatar{width:34px;height:34px;background:#d3bda0;color:#4a4a36;border-radius:50%;display:grid;place-items:center;font-weight:800;font-size:12px}.main{width:calc(100% - 250px);margin-left:250px;min-height:100vh;display:flex;flex-direction:column}.topbar{height:72px;background:#fff;border-bottom:1px solid #edf0e9;display:flex;align-items:center;justify-content:space-between;padding:0 38px}.breadcrumbs{display:flex;align-items:center;gap:9px;font-size:11px;color:#9aa49b}.breadcrumbs strong{font-weight:700;color:#48594d}.top-actions{display:flex;align-items:center;gap:16px}.live-pill{display:flex;gap:7px;align-items:center;color:#758b78;font-size:9px;font-weight:700;letter-spacing:.75px}.live-pill span,.last-updated span,.footer i{width:6px;height:6px;border-radius:50%;background:#78aa78;display:inline-block}.icon-button{border:0;background:transparent;color:#718077;display:grid;place-items:center;padding:3px}.top-avatar{width:32px;height:32px;font-size:11px}.content{width:100%;max-width:1800px;margin:0 auto;padding:37px 39px 45px;flex:1}.page-heading{display:flex;justify-content:space-between;align-items:flex-end;gap:20px;margin-bottom:30px}.eyebrow,.section-kicker{color:#849489;font-size:9px;font-weight:800;letter-spacing:1.3px}.eyebrow{display:flex;align-items:center;gap:7px;color:#829783}.eyebrow span{width:7px;height:7px;border-radius:2px;background:#94b28b}.page-heading h1{font-family:Manrope,sans-serif;font-size:29px;line-height:1.2;letter-spacing:-1.3px;margin:9px 0 7px;color:#263b30;font-weight:800}.page-heading p,.panel-heading p,.report-toolbar p{margin:0;color:#909b91;font-size:12px;line-height:1.5}.heading-actions{display:flex;gap:9px}.button{border-radius:7px;padding:10px 14px;display:inline-flex;align-items:center;justify-content:center;gap:8px;font-size:11px;font-weight:700;white-space:nowrap;min-height:39px}.button-light{background:#fff;color:#405448;border:1px solid #dfe7de}.button-light:hover{background:#f7faf5}.button-primary{background:#315f46;color:white;border:1px solid #315f46;box-shadow:0 3px 6px #2d553d18}.button-primary:hover{background:#254e39}.overview-bar{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}.overview-bar>div:first-child{display:flex;align-items:center;gap:9px}.overview-icon{width:29px;height:29px;border:1px solid #dde7d9;border-radius:8px;color:#729172;background:#f0f5eb;display:grid;place-items:center}.overview-bar strong{font-size:12px;display:block}.overview-bar small{display:block;font-size:10px;color:#9ba69b;margin-top:3px}.last-updated{display:flex;align-items:center;gap:6px;font-size:10px;color:#98a399}.metrics-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:17px}.metric-card{min-height:149px;text-align:left;background:#fff;border:1px solid #ebefe8;border-radius:10px;padding:17px 18px;box-shadow:0 4px 16px rgba(42,63,44,.025);color:var(--ink);transition:transform .18s,border-color .18s}.metric-card:hover{transform:translateY(-2px);border-color:#cbdcc7}.metric-top{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:13px}.metric-icon,.action-icon{height:35px;width:35px;border-radius:9px;display:grid;place-items:center}.sage{background:#e8f0e5;color:#628664}.sand{background:#f3eee4;color:#aa936e}.mint{background:#e5f1e9;color:#59966f}.peach{background:#faeee7;color:#bd886f}.card-arrow{color:#b8c2b8}.metric-label{display:block;color:#8c998e;font-size:10.5px;font-weight:600}.metric-card>strong{display:block;font-family:Manrope,sans-serif;font-size:25px;letter-spacing:-1px;margin-top:5px;color:#263a2e}.metric-sub{display:block;color:#a0aba0;font-size:10px;margin-top:4px}.dashboard-grid{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(280px,1fr);gap:16px}.panel{background:#fff;border:1px solid #e9eee7;border-radius:10px;box-shadow:0 4px 16px rgba(42,63,44,.025);min-width:0}.chart-panel,.allocation-panel,.activity-panel{padding:20px}.panel-heading{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}.panel-heading h2,.report-toolbar h2{font-family:Manrope,sans-serif;font-size:15px;letter-spacing:-.35px;margin:6px 0 3px;color:#2b3e32}.range-select,.report-select{display:flex;align-items:center;gap:7px;border:1px solid #e8eee6;border-radius:6px;padding:8px 9px;color:#7b897d;background:#fff}.range-select select,.report-select select{appearance:none;border:0;outline:0;color:#637467;background:transparent;font-size:10px;font-weight:600;cursor:pointer}.chart-legend{display:flex;align-items:center;gap:15px;margin-top:24px;color:#89978a;font-size:10px}.chart-legend span,.allocation-list span{display:inline-flex;align-items:center;gap:6px}.chart-legend i,.allocation-list i{display:inline-block;width:7px;height:7px;border-radius:50%}.legend-scheduled{background:#a8c4a0}.legend-billed{background:#4d8562}.legend-pending{background:#d8e5d2}.legend-alert{background:#d59a80}.chart-legend small{margin-left:auto;color:#abb4ab;font-size:9px}.chart-wrap{height:224px;margin-top:12px}.chart-wrap svg{height:190px;width:100%;overflow:visible}.gridline{stroke:#edf1eb;stroke-width:1;stroke-dasharray:3 4}.scheduled-line,.billed-line{fill:none;stroke-linejoin:round;stroke-linecap:round;stroke-width:2.5;vector-effect:non-scaling-stroke}.scheduled-line{stroke:#a8c4a0}.billed-line{stroke:#4d8562}.chart-labels{display:flex;justify-content:space-between;color:#a6b0a6;font-size:9px;margin:0 20px}.chart-empty{height:222px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:#a9b7aa;font-size:11px}.chart-empty strong{color:#738579;font-size:12px}.chart-empty span{font-size:10px}.plain-icon{border:0;background:transparent;color:#a3b0a4;padding:2px}.donut-wrap{display:flex;justify-content:center;margin:21px 0 16px}.donut{width:132px;height:132px;border-radius:50%;background:conic-gradient(#61956d var(--percent),#eaf0e7 0);padding:13px}.donut>div{width:100%;height:100%;border-radius:50%;background:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center}.donut strong{font-family:Manrope,sans-serif;font-size:27px;color:#31483a;letter-spacing:-1px}.donut strong small{font-size:14px}.donut span{color:#9ba99c;font-size:10px;margin-top:2px}.allocation-list{display:grid;gap:12px;padding:2px 0}.allocation-list>div{display:flex;justify-content:space-between;align-items:center;font-size:10px;color:#89978a}.allocation-list strong{font-size:11px;color:#405448}.text-link{border:0;background:transparent;color:#507c58;font-size:10.5px;font-weight:700;display:inline-flex;align-items:center;gap:7px;padding:0}.allocation-link{border-top:1px solid #eef2eb;width:100%;justify-content:space-between;padding-top:14px;margin-top:14px}.billing-panel{overflow:hidden}.billing-panel .panel-heading{padding:21px 20px 18px}.compact{align-items:center}.table-scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:10.5px;text-align:left;white-space:nowrap}th{padding:11px 17px;background:#f9fbf8;color:#9ba99d;font-size:8.5px;letter-spacing:.65px;font-weight:700}td{border-top:1px solid #f1f3f0;padding:12px 17px;color:#536459}td:first-child{font-weight:700;color:#3a5042}.invoice-id{display:inline-flex;align-items:center;gap:8px}.file-mini{width:29px;height:29px;display:inline-grid;place-items:center;border-radius:7px;background:#edf3ea;color:#7a9a77;flex-shrink:0}.muted{color:#9ca99e}.status{display:inline-flex;align-items:center;gap:5px;color:#689570;background:#edf6ed;border-radius:20px;padding:5px 8px;font-size:9px;font-weight:700}.status i{width:5px;height:5px;border-radius:50%;background:#7eaf84}.status-pending{color:#be8a65;background:#faf2e9}.status-pending i{background:#d5a77e}.empty{display:flex;flex-direction:column;align-items:center;text-align:center;padding:32px 15px;color:#9daaa0}.empty>span{height:38px;width:38px;border-radius:12px;display:grid;place-items:center;background:#f2f6ef;color:#9ab198;margin-bottom:9px}.empty strong{font-size:11px;color:#728276}.empty p{font-size:10px;margin:5px 0 0;color:#a2aea4}.activity-list{min-height:175px}.activity-row{display:flex;gap:10px;padding:15px 0;border-bottom:1px solid #f1f3ef;align-items:flex-start}.activity-icon{width:30px;height:30px;background:#eef5eb;color:#7b9e78;border-radius:8px;display:grid;place-items:center;flex-shrink:0}.activity-row>div{flex:1;min-width:0}.activity-row strong,.activity-row small,.activity-row em{display:block}.activity-row strong{font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.activity-row small{font-size:9px;color:#9ca89e;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:4px}.activity-row em{font-size:9px;color:#b1bab1;font-style:normal;margin-top:5px}.activity-status,.tag{font-size:9px;color:#75977b;background:#eef6ed;padding:4px 7px;border-radius:5px}.activity-link{margin-top:15px}.file-list strong,.file-list small{white-space:normal;overflow-wrap:anywhere}.footer{border-top:1px solid #e8ede6;margin:0 39px;padding:18px 0;display:flex;justify-content:space-between;gap:10px;font-size:9px;color:#a2ada3}.footer b{padding:0 4px;color:#c8d0c7}.footer i{margin-right:5px}.mobile-menu,.mobile-close{display:none}.alert,.notice{display:flex;align-items:center;gap:10px;background:#fff5ed;border:1px solid #f1d8c5;color:#946c51;padding:12px 14px;border-radius:8px;margin-bottom:18px;font-size:11px}.alert span,.notice span{flex:1}.alert a{font-weight:700;display:flex;align-items:center;gap:4px}.alert button,.notice button{border:0;background:transparent;color:inherit;font-size:11px;font-weight:700}.notice{background:#eef7ec;border-color:#d6e8d1;color:#527e58}.notice-error{background:#fff3ee;border-color:#f2d9cd;color:#aa715f}.import-layout{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(290px,1fr);gap:16px}.upload-panel,.import-right .panel{padding:23px}.import-right{display:grid;gap:16px;align-content:start}.field-label{font-size:9px;letter-spacing:.8px;font-weight:800;color:#849489;display:block;margin:24px 0 8px}.field-select{width:100%;border:1px solid #e1e9df;border-radius:7px;background:white;color:#4c5f52;padding:11px;font-size:11px;outline-color:#88ad88}.drop-zone{margin-top:18px;min-height:210px;border:1.5px dashed #ccdccc;border-radius:9px;background:#fafcf9;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:7px;cursor:pointer;color:#96a699}.drop-zone.dragging{border-color:#648b68;background:#eef6ec}.drop-zone.disabled{opacity:.6;cursor:not-allowed}.drop-zone input{position:absolute;opacity:0;width:1px;height:1px}.upload-icon{width:49px;height:49px;display:grid;place-items:center;border-radius:14px;background:#eaf2e7;color:#749773;margin-bottom:4px}.drop-zone strong{font-size:12px;color:#536a58}.drop-zone span{font-size:11px}.drop-zone b{color:#5b8d61}.drop-zone small{font-size:9px;margin-top:4px;color:#b2bcb1}.upload-submit{width:100%;margin-top:16px}.selected-files{margin-top:12px}.selected-files>div{display:flex;align-items:center;gap:8px;padding:8px;color:#67836c;font-size:11px}.selected-files span{flex:1}.selected-files small{color:#a1aea2}.safe-note{margin-top:18px;padding-top:16px;border-top:1px solid #eef2eb;display:flex;align-items:center;gap:8px;color:#9ba99d;font-size:10px}.safe-note svg{color:#8ba887}.action-row{width:100%;display:flex;align-items:center;text-align:left;gap:12px;border:1px solid #edf1eb;border-radius:8px;background:#fff;padding:12px;margin-top:13px;color:#9eada0}.action-row>span:nth-child(2){flex:1}.action-row strong,.action-row small,.status-item strong,.status-item small{display:block}.action-row strong,.status-item strong{font-size:11px;color:#465b4d}.action-row small,.status-item small{font-size:10px;color:#a0ada1;margin-top:4px}.status-item{display:flex;align-items:center;gap:10px;border-bottom:1px solid #f0f3ee;padding:15px 0}.status-item>div{flex:1;min-width:0}.status-item small{overflow:hidden;text-overflow:ellipsis}.status-foot{display:flex;justify-content:space-between;font-size:10px;color:#9ba89c;margin-top:16px}.status-foot strong{color:#607465}.report-panel{overflow:hidden}.report-toolbar{display:flex;justify-content:space-between;align-items:flex-end;gap:15px;padding:22px}.report-controls{display:flex;gap:8px}.search-field{display:flex;align-items:center;gap:7px;border:1px solid #e6ece4;border-radius:6px;padding:8px 10px;color:#9dac9f}.search-field input{border:0;outline:0;width:140px;color:#56685a;font-size:10px}.report-select select{max-width:145px}.report-warning{background:#fff8ed;padding:10px 20px;font-size:10px;color:#a18157}.report-warning a{text-decoration:underline}.table-footer{display:flex;justify-content:space-between;align-items:center;padding:15px 19px;border-top:1px solid #eef2eb;font-size:10px;color:#9aa89b}.table-footer div{display:flex;align-items:center;gap:10px}.table-footer button{border:1px solid #e7ede5;border-radius:5px;background:white;color:#7d8d80;display:grid;place-items:center;width:27px;height:27px}.table-loading{height:180px;display:flex;align-items:center;justify-content:center;gap:9px;color:#94a494;font-size:11px}.spin{animation:spin 1s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}.classic-note{display:flex;gap:8px;align-items:center;padding:12px 15px;background:#eef4e9;color:#6b8c6c;border:1px solid #dfeadb;border-radius:7px;font-size:10px;margin-bottom:14px}.classic-frame{height:calc(100vh - 230px);min-height:600px;border:1px solid #e6ece4;border-radius:9px;overflow:hidden;background:white}.classic-frame iframe{border:0;width:100%;height:100%}.scrim{display:none}
+ @media(max-width:1200px){.metrics-grid{grid-template-columns:repeat(2,1fr)}.dashboard-grid{grid-template-columns:minmax(0,1fr) minmax(260px,.8fr)}.content{padding:30px}.topbar{padding:0 30px}.footer{margin:0 30px}}@media(max-width:900px){.sidebar{transform:translateX(-100%);transition:transform .2s}.sidebar-open{transform:translateX(0)}.main{width:100%;margin:0}.mobile-menu,.mobile-close{display:grid}.mobile-close{margin-left:auto;color:#a9bdad}.scrim{display:block;position:fixed;inset:0;border:0;background:#14271eb0;z-index:19}.topbar{justify-content:flex-start;gap:15px}.top-actions{margin-left:auto}.dashboard-grid{grid-template-columns:1fr 1fr}.billing-panel{grid-column:1 / -1}.activity-panel{grid-column:1 / -1}.import-layout{grid-template-columns:1fr}.import-right{grid-template-columns:1fr 1fr}}@media(max-width:600px){.topbar{height:62px;padding:0 18px}.content{padding:26px 17px 35px}.page-heading{align-items:flex-start;flex-direction:column;margin-bottom:24px}.page-heading h1{font-size:25px}.heading-actions{width:100%}.heading-actions .button{flex:1}.live-pill{display:none}.top-actions{gap:12px}.metrics-grid{gap:10px}.metric-card{padding:14px;min-height:133px}.metric-card>strong{font-size:22px}.metric-sub{font-size:9px}.dashboard-grid{grid-template-columns:1fr}.billing-panel,.activity-panel{grid-column:auto}.chart-legend small{display:none}.footer{margin:0 17px;flex-direction:column}.import-right{grid-template-columns:1fr}.report-toolbar{align-items:flex-start;flex-direction:column}.report-controls{width:100%;flex-wrap:wrap}.search-field{flex:1}.search-field input{width:100%}.report-select{flex:1}.classic-frame{min-height:700px}.last-updated{font-size:9px}}
+diff --git a/fifo_billing_system/wrangler.jsonc b/fifo_billing_system/wrangler.jsonc
+index 31c7f7d..007d9f7 100644
+--- a/fifo_billing_system/wrangler.jsonc
++++ b/fifo_billing_system/wrangler.jsonc
+@@ -3,6 +3,11 @@
+   "name": "billing-fifo",
+   "main": "../src/index.js",
+   "compatibility_date": "2026-12-21",
++  // The AWS SDK's browser build needs DOMParser, which Workers do not have, so listing
++  // files would crash. Use the parser the SDK ships for Node (aws/aws-sdk-js-v3#8450).
++  "alias": {
++    "@aws-sdk/xml-builder": "@aws-sdk/xml-builder/dist-cjs/index.js"
++  },
+   "assets": {
+     "directory": "react/dist",
+     "binding": "ASSETS",
+diff --git a/package-lock.json b/package-lock.json
+index 35efe50..9219c1d 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -8,6 +8,10 @@
+       "name": "fifo-billing-edge-proxy",
+       "version": "1.0.0",
+       "hasInstallScript": true,
++      "dependencies": {
++        "@aws-sdk/client-s3": "^3.1195.0",
++        "@aws-sdk/s3-request-presigner": "^3.1195.0"
++      },
+       "devDependencies": {
+         "wrangler": "4.176.1"
+       },
+@@ -15,6 +19,332 @@
+         "node": ">=20"
+       }
+     },
++    "node_modules/@aws-sdk/checksums": {
++      "version": "3.1003.0",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/checksums/-/checksums-3.1003.0.tgz",
++      "integrity": "sha512-W8qHobioYECJiH7Z6VvkFhkvpFKvN0Uup4MMYvSdWypZvHyd2bmeRwjpI/UWPHOUbYgU6RzoW39pr5YTkloj5Q==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/core": "^3.982.2",
++        "@aws-sdk/types": "^3.975.2",
++        "@smithy/core": "^3.43.2",
++        "@smithy/types": "^4.21.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/client-s3": {
++      "version": "3.1195.0",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/client-s3/-/client-s3-3.1195.0.tgz",
++      "integrity": "sha512-Cz6IplxhQ3lwQfekNG/bHwugdMbVk29+GtSbPCFTGPVi18vMtnOFOmwxNjmo+d1HnKBnM5oVW7SyNFoa4B1c3A==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/checksums": "^3.1003.0",
++        "@aws-sdk/core": "^3.982.2",
++        "@aws-sdk/credential-provider-node": "^3.973.2",
++        "@aws-sdk/middleware-sdk-s3": "^3.972.98",
++        "@aws-sdk/signature-v4-multi-region": "^3.996.53",
++        "@aws-sdk/types": "^3.975.2",
++        "@smithy/core": "^3.43.2",
++        "@smithy/fetch-http-handler": "^5.8.1",
++        "@smithy/node-http-handler": "^4.14.2",
++        "@smithy/types": "^4.21.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/core": {
++      "version": "3.982.2",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/core/-/core-3.982.2.tgz",
++      "integrity": "sha512-HfR8wRRXRAXC1/baKX3oLhTd9oky9ZRaDLSRFx8wufNH0eiOgLBbiaaJ6cInbNePQ5Udl4dlP8KqX7f4wScFQg==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/types": "^3.975.2",
++        "@aws-sdk/xml-builder": "^3.972.45",
++        "@aws/lambda-invoke-store": "^0.3.0",
++        "@smithy/core": "^3.43.2",
++        "@smithy/signature-v4": "^5.7.6",
++        "@smithy/types": "^4.21.0",
++        "bowser": "^2.11.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/credential-provider-env": {
++      "version": "3.972.91",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/credential-provider-env/-/credential-provider-env-3.972.91.tgz",
++      "integrity": "sha512-GgRdYPoGrkkcNMs7PNdLuHpDsavV2MCk8EsVItNBIfjokkHVt1fQxNlXky+DvqRCJRUFwn4czcIqyLlbyKHBVA==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/core": "^3.982.2",
++        "@aws-sdk/types": "^3.975.2",
++        "@smithy/core": "^3.43.2",
++        "@smithy/types": "^4.21.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/credential-provider-http": {
++      "version": "3.973.2",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/credential-provider-http/-/credential-provider-http-3.973.2.tgz",
++      "integrity": "sha512-6JhXZoHPcwtdS8e6F9Khlh+TIR/ZsqYLNUmlzXSNOTSHO5azJrn122OynhsDHHAdKT4tItU8MCmBygqDXzMTpA==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/core": "^3.982.2",
++        "@aws-sdk/types": "^3.975.2",
++        "@smithy/core": "^3.43.2",
++        "@smithy/fetch-http-handler": "^5.8.1",
++        "@smithy/node-http-handler": "^4.14.2",
++        "@smithy/types": "^4.21.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/credential-provider-ini": {
++      "version": "3.974.2",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/credential-provider-ini/-/credential-provider-ini-3.974.2.tgz",
++      "integrity": "sha512-3henlKD5rbOFFUR9S1ziuFHWMWm/S5uqm+cgfq6QBl2K0fOwdGRzjmQX/Kc1tExF/KZS+8Fw7jK/aWJfnuZmSw==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/core": "^3.982.2",
++        "@aws-sdk/credential-provider-env": "^3.972.91",
++        "@aws-sdk/credential-provider-http": "^3.973.2",
++        "@aws-sdk/credential-provider-login": "^3.973.2",
++        "@aws-sdk/credential-provider-process": "^3.972.91",
++        "@aws-sdk/credential-provider-sso": "^3.974.2",
++        "@aws-sdk/credential-provider-web-identity": "^3.973.2",
++        "@aws-sdk/nested-clients": "^3.998.10",
++        "@aws-sdk/types": "^3.975.2",
++        "@smithy/core": "^3.43.2",
++        "@smithy/credential-provider-imds": "^4.6.0",
++        "@smithy/types": "^4.21.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/credential-provider-login": {
++      "version": "3.973.2",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/credential-provider-login/-/credential-provider-login-3.973.2.tgz",
++      "integrity": "sha512-Ly90DZaPvokalBRksHvd14g+ZXzAOUV7q/aUEpKdtkhEWtr8v7N2wXy9RV1lGoiPirDui7H1BPp75sEN/O+VNA==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/core": "^3.982.2",
++        "@aws-sdk/nested-clients": "^3.998.10",
++        "@aws-sdk/types": "^3.975.2",
++        "@smithy/core": "^3.43.2",
++        "@smithy/types": "^4.21.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/credential-provider-node": {
++      "version": "3.973.2",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/credential-provider-node/-/credential-provider-node-3.973.2.tgz",
++      "integrity": "sha512-iChm8x0NFwCXSfYzCuA1IS33fnW4N3EZCuwItMy1pOCMwVH5OLCIxjO82btS45oQvMgnDObUsSf9s80Yox8XMQ==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/core": "^3.982.2",
++        "@aws-sdk/credential-provider-env": "^3.972.91",
++        "@aws-sdk/credential-provider-http": "^3.973.2",
++        "@aws-sdk/credential-provider-ini": "^3.974.2",
++        "@aws-sdk/credential-provider-process": "^3.972.91",
++        "@aws-sdk/credential-provider-sso": "^3.974.2",
++        "@aws-sdk/credential-provider-web-identity": "^3.973.2",
++        "@aws-sdk/types": "^3.975.2",
++        "@smithy/core": "^3.43.2",
++        "@smithy/credential-provider-imds": "^4.6.0",
++        "@smithy/types": "^4.21.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/credential-provider-process": {
++      "version": "3.972.91",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/credential-provider-process/-/credential-provider-process-3.972.91.tgz",
++      "integrity": "sha512-vfehOZfYOy2w5u/YMaYUQQ685As9UBHSU34h3eksK7WBxdKvDQaqLpvzFt48GUK7RkJ/5454eDetJZcQ5sMR/Q==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/core": "^3.982.2",
++        "@aws-sdk/types": "^3.975.2",
++        "@smithy/core": "^3.43.2",
++        "@smithy/types": "^4.21.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/credential-provider-sso": {
++      "version": "3.974.2",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/credential-provider-sso/-/credential-provider-sso-3.974.2.tgz",
++      "integrity": "sha512-Fb10YytbqRnzhVVdpEMoojbcuoKpg479fxLrh97Tv84PdEyLtvkJZ5nhvI7VruKxra7sMknJIXMSabY/+YGF6g==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/core": "^3.982.2",
++        "@aws-sdk/nested-clients": "^3.998.10",
++        "@aws-sdk/token-providers": "^3.1193.0",
++        "@aws-sdk/types": "^3.975.2",
++        "@smithy/core": "^3.43.2",
++        "@smithy/types": "^4.21.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/credential-provider-web-identity": {
++      "version": "3.973.2",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/credential-provider-web-identity/-/credential-provider-web-identity-3.973.2.tgz",
++      "integrity": "sha512-bZLZZxkuDh0hmBQPKl+1PQTCMV+FhAo7zKt3VNQ1aJuKb6NN5kZUJMVK/LQgo9KEtBbRj7b4ISky3PGqPcd6bA==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/core": "^3.982.2",
++        "@aws-sdk/nested-clients": "^3.998.10",
++        "@aws-sdk/types": "^3.975.2",
++        "@smithy/core": "^3.43.2",
++        "@smithy/types": "^4.21.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/middleware-sdk-s3": {
++      "version": "3.972.98",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/middleware-sdk-s3/-/middleware-sdk-s3-3.972.98.tgz",
++      "integrity": "sha512-EQoNB4sJF5Wst/fPVLP3yct/p/DjpAi2VuqiNTT++XaXT+B1qRRnmx8xHvqaE7pWNnMe/mOnsVCxBhnBevJlZA==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/core": "^3.982.2",
++        "@aws-sdk/signature-v4-multi-region": "^3.996.53",
++        "@aws-sdk/types": "^3.975.2",
++        "@smithy/core": "^3.43.2",
++        "@smithy/types": "^4.21.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/nested-clients": {
++      "version": "3.998.10",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/nested-clients/-/nested-clients-3.998.10.tgz",
++      "integrity": "sha512-WMKqcts+bR+F6tWUuQD7k/B1W5swrHzB2sB0zrq+CqweUd6yLYsAPVHXXAeDZ43/yir0pJiWmmSZAb384JZ55g==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/core": "^3.982.2",
++        "@aws-sdk/signature-v4-multi-region": "^3.996.53",
++        "@aws-sdk/types": "^3.975.2",
++        "@smithy/core": "^3.43.2",
++        "@smithy/fetch-http-handler": "^5.8.1",
++        "@smithy/node-http-handler": "^4.14.2",
++        "@smithy/types": "^4.21.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/s3-request-presigner": {
++      "version": "3.1195.0",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/s3-request-presigner/-/s3-request-presigner-3.1195.0.tgz",
++      "integrity": "sha512-tcfv4PgjoqXVVULMI2Bj753QQcz6PahDGAt2y8Z5tZ64WwNjWjJvPOu6owUPgFGCiA6RJPMn3Web4UG6ALkC8g==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/core": "^3.982.2",
++        "@aws-sdk/signature-v4-multi-region": "^3.996.53",
++        "@aws-sdk/types": "^3.975.2",
++        "@smithy/core": "^3.43.2",
++        "@smithy/types": "^4.21.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/signature-v4-multi-region": {
++      "version": "3.996.53",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/signature-v4-multi-region/-/signature-v4-multi-region-3.996.53.tgz",
++      "integrity": "sha512-Qsy2NibCVCoacZk3thQzWJ9OIsec64cCRhH+6vO/ugqty71Km/w+vnqX4dcJzj6ExaTmE4C1t6qei8Xg6I0W7w==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/types": "^3.975.2",
++        "@smithy/signature-v4": "^5.7.6",
++        "@smithy/types": "^4.21.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/token-providers": {
++      "version": "3.1195.0",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/token-providers/-/token-providers-3.1195.0.tgz",
++      "integrity": "sha512-pnz9m6Q8Z14ebwEONxa1mbHt/uaYEYlg5Rqp7/LubdGjqsSrGql6y5TNTDNlCnee4eJfcEIPhWI6bQq6XwXZ3g==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@aws-sdk/core": "^3.982.2",
++        "@aws-sdk/nested-clients": "^3.998.10",
++        "@aws-sdk/types": "^3.975.2",
++        "@smithy/core": "^3.43.2",
++        "@smithy/types": "^4.21.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/types": {
++      "version": "3.975.2",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/types/-/types-3.975.2.tgz",
++      "integrity": "sha512-i5x3rnVFwM3ILVRDwCYDEFME/ij1peaqXyS0QiQprTMlUSkjIDp/YQ54KvUkKSjowovJstHVkqafog25RzfTTg==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@smithy/types": "^4.21.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/xml-builder": {
++      "version": "3.972.45",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/xml-builder/-/xml-builder-3.972.45.tgz",
++      "integrity": "sha512-sUQoJdm6x7UTNYZmHFG+gBiV7A66T+e4Olc1FupTmigT0wbARd/nmLZk0/KkC4qi9YXHE6RaALGiSZf0iETinQ==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@smithy/types": "^4.21.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws/lambda-invoke-store": {
++      "version": "0.3.0",
++      "resolved": "https://registry.npmjs.org/@aws/lambda-invoke-store/-/lambda-invoke-store-0.3.0.tgz",
++      "integrity": "sha512-sl4Bm6yiMNYrZKkqqDFWN0UfnWhlS8ivKxrYl+6t0gCLrqr8y3B2IqZZbFRkfaVVp7C/baApyh71P+LeE1A2sQ==",
++      "license": "Apache-2.0",
++      "engines": {
++        "node": ">=18.0.0"
++      }
++    },
+     "node_modules/@cloudflare/kv-asset-handler": {
+       "version": "0.5.1",
+       "resolved": "https://registry.npmjs.org/@cloudflare/kv-asset-handler/-/kv-asset-handler-0.5.1.tgz",
+@@ -1220,6 +1550,87 @@
+         "url": "https://github.com/sindresorhus/is?sponsor=1"
+       }
+     },
++    "node_modules/@smithy/core": {
++      "version": "3.43.3",
++      "resolved": "https://registry.npmjs.org/@smithy/core/-/core-3.43.3.tgz",
++      "integrity": "sha512-rCI4izVySauHo8TDsINIL/iaNoobsAG3jDJC+7+vDv7z1m5RCDaVR7kD5LbACVAG6f2Q62O6D5YOPYQsIUputw==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@smithy/types": "^4.21.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=18.0.0"
++      }
++    },
++    "node_modules/@smithy/credential-provider-imds": {
++      "version": "4.6.0",
++      "resolved": "https://registry.npmjs.org/@smithy/credential-provider-imds/-/credential-provider-imds-4.6.0.tgz",
++      "integrity": "sha512-cqIzl6UkKl2O/KvGhO0Ebgq72POAsYp6n65n5Zh2CtCCcCaMsaG0D8f58j0uI/M7YlYn9Lplc6e/jtQzCc/bOA==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@smithy/core": "^3.42.0",
++        "@smithy/types": "^4.21.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=18.0.0"
++      }
++    },
++    "node_modules/@smithy/fetch-http-handler": {
++      "version": "5.8.1",
++      "resolved": "https://registry.npmjs.org/@smithy/fetch-http-handler/-/fetch-http-handler-5.8.1.tgz",
++      "integrity": "sha512-h8BdMUrUBhMhMaeK7QqAdINRZezCGuYOCpcOZZ1ewxbHST9rdTd09xwNpvLTYfzDRehxQiReK4SKbdYZxBA+ew==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@smithy/core": "^3.39.0",
++        "@smithy/types": "^4.20.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=18.0.0"
++      }
++    },
++    "node_modules/@smithy/node-http-handler": {
++      "version": "4.14.2",
++      "resolved": "https://registry.npmjs.org/@smithy/node-http-handler/-/node-http-handler-4.14.2.tgz",
++      "integrity": "sha512-i1uORV1v3qBqP43ayRKzIdm1q5x14tf8N4Dd06/QUX1Szm6VxHMrTsu20X5E63UFsaNZCRjI4SXG0jDmqYa+3w==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@smithy/core": "^3.39.0",
++        "@smithy/types": "^4.20.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=18.0.0"
++      }
++    },
++    "node_modules/@smithy/signature-v4": {
++      "version": "5.7.6",
++      "resolved": "https://registry.npmjs.org/@smithy/signature-v4/-/signature-v4-5.7.6.tgz",
++      "integrity": "sha512-pUD4rYByPT0JzealoFbIO5XkyeJxYjrXCjMAdKL16pOKH4aVIY3PnD3RUfWrHv0/NLxQDV4r/uS6RVDdB3sANw==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@smithy/core": "^3.42.0",
++        "@smithy/types": "^4.21.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=18.0.0"
++      }
++    },
++    "node_modules/@smithy/types": {
++      "version": "4.21.0",
++      "resolved": "https://registry.npmjs.org/@smithy/types/-/types-4.21.0.tgz",
++      "integrity": "sha512-4zXqqxCPZFUQ5ByaqaCrMCiaKo2aJ7df05sVEy+hdWMtDzNXIkPoy8S0ZpgYZSrBAii/3YtLAAkfq92lNeEd0g==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=18.0.0"
++      }
++    },
+     "node_modules/@speed-highlight/core": {
+       "version": "1.2.24",
+       "resolved": "https://registry.npmjs.org/@speed-highlight/core/-/core-1.2.24.tgz",
+@@ -1308,6 +1719,12 @@
+       "dev": true,
+       "license": "MIT"
+     },
++    "node_modules/bowser": {
++      "version": "2.15.1",
++      "resolved": "https://registry.npmjs.org/bowser/-/bowser-2.15.1.tgz",
++      "integrity": "sha512-ma47ABeUiTsmG4McKDtGCgQSiTCatM97Mlbn13K42N1kPSFE14oN3WFMjtyL4KubhGvQTqYheKl4Qx2bJtMXLQ==",
++      "license": "MIT"
++    },
+     "node_modules/call-bind-apply-helpers": {
+       "version": "1.0.2",
+       "resolved": "https://registry.npmjs.org/call-bind-apply-helpers/-/call-bind-apply-helpers-1.0.2.tgz",
+@@ -1933,9 +2350,7 @@
+       "version": "2.9.1",
+       "resolved": "https://registry.npmjs.org/tslib/-/tslib-2.9.1.tgz",
+       "integrity": "sha512-a4Ux9VKuIMHsOS7ENbEq6hK2ZGYIT27Rtl0E4eD9KqwxhKiQeMZE/9xb3IdYwWaSOyIBQLExhQgXDTYoiCxnWA==",
+-      "dev": true,
+-      "license": "0BSD",
+-      "optional": true
++      "license": "0BSD"
+     },
+     "node_modules/undici": {
+       "version": "8.13.1",
+diff --git a/package.json b/package.json
+index 6f40857..2bb054c 100644
+--- a/package.json
++++ b/package.json
+@@ -18,5 +18,9 @@
+   },
+   "engines": {
+     "node": ">=20"
++  },
++  "dependencies": {
++    "@aws-sdk/client-s3": "^3.1195.0",
++    "@aws-sdk/s3-request-presigner": "^3.1195.0"
+   }
+ }
+diff --git a/src/index.js b/src/index.js
+index 2ba23f6..ce88168 100644
+--- a/src/index.js
++++ b/src/index.js
+@@ -1,3 +1,5 @@
++import { handleStorage } from './storage.js';
++
+ const HOP_BY_HOP = [
+   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
+   'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade',
+@@ -17,7 +19,7 @@ function failure(status, message) {
+   });
+ }
+ 
+-export default {
++const worker = {
+   async fetch(request, env) {
+     const incoming = new URL(request.url);
+     if (incoming.pathname === '/__edge_health' && (request.method === 'GET' || request.method === 'HEAD')) {
+@@ -38,6 +40,13 @@ export default {
+       }
+     }
+ 
++    // Storage links are signed here, but only after Flask confirms who is signed in.
++    if (incoming.pathname.startsWith('/api/storage/')) {
++      const headers = { cookie: request.headers.get('cookie') ?? '' };
++      const backend = path => worker.fetch(new Request(new URL(path, incoming), { headers }), env);
++      return handleStorage(request, env, backend);
++    }
++
+     let origin;
+     try {
+       origin = new URL(env.ORIGIN_BASE_URL);
+@@ -100,3 +109,5 @@ export default {
+     });
+   },
+ };
++
++export default worker;
+diff --git a/src/storage.js b/src/storage.js
+new file mode 100644
+index 0000000..d4b17e3
+--- /dev/null
++++ b/src/storage.js
+@@ -0,0 +1,129 @@
++// File storage for the billing app, on any S3-compatible bucket (Neon Object Storage).
++//
++// Files travel directly between the browser and the bucket through short-lived signed
++// links. The Worker only checks the user's login and signs links, so the storage keys
++// never leave it.
++import { GetObjectCommand, PutObjectCommand, S3Client, S3ServiceException, paginateListObjectsV2 } from '@aws-sdk/client-s3';
++import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
++
++const SETTINGS = ['AWS_ENDPOINT_URL_S3', 'AWS_REGION', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'S3_BUCKET'];
++const FOLDER = 'billing-files/';
++const FILE_TYPES = /\.(csv|xlsx|xlsm|xls)$/i;
++const LINK_SECONDS = 300;
++const LIST_LIMIT = 500;
++
++/** An error whose message is safe and useful to show to the user. */
++class StorageError extends Error {
++  constructor(status, message) {
++    super(message);
++    this.status = status;
++  }
++}
++
++const fileName = key => key.slice(key.lastIndexOf('/') + 1);
++
++export function createStorage(env) {
++  // Values pasted from a .env file often keep their quotes, which are never part of the value.
++  const settings = Object.fromEntries(
++    SETTINGS.map(name => [name, (env[name] ?? '').trim().replace(/^(["'])(.*)\1$/, '$2')]),
++  );
++  const missing = SETTINGS.filter(name => !settings[name]);
++  if (missing.length) throw new StorageError(503, `File storage is not set up yet. Missing: ${missing.join(', ')}.`);
++
++  const bucket = settings.S3_BUCKET;
++  const client = new S3Client({
++    endpoint: settings.AWS_ENDPOINT_URL_S3,
++    region: settings.AWS_REGION,
++    credentials: { accessKeyId: settings.AWS_ACCESS_KEY_ID, secretAccessKey: settings.AWS_SECRET_ACCESS_KEY },
++    forcePathStyle: true, // Neon only accepts endpoint/bucket/key addresses.
++    // By default the SDK signs a checksum of an empty file into upload links, which breaks real uploads.
++    requestChecksumCalculation: 'WHEN_REQUIRED',
++  });
++
++  return {
++    client,
++    bucket,
++
++    /** The newest files first, plus the total number stored. */
++    async list() {
++      const files = [];
++      for await (const page of paginateListObjectsV2({ client }, { Bucket: bucket, Prefix: FOLDER })) {
++        for (const { Key, Size, LastModified } of page.Contents ?? []) {
++          const name = fileName(Key);
++          if (name) files.push({ key: Key, name, size: Size, modified: LastModified.toISOString() });
++        }
++      }
++      files.sort((a, b) => b.modified.localeCompare(a.modified));
++      return { files: files.slice(0, LIST_LIMIT), total: files.length };
++    },
++
++    /** A link the browser can PUT one new file to. */
++    async uploadLink(originalName) {
++      // Keep the user's own name, apart from control characters and those Windows does not allow.
++      const cleaned = String(originalName ?? '').replace(/[\p{Cc}\p{Cs}<>:"/\\|?*]/gu, '_');
++      const name = [...cleaned].slice(-120).join('');
++      if (!FILE_TYPES.test(name)) throw new StorageError(400, 'Only CSV and Excel files (.csv, .xlsx, .xlsm, .xls) can be stored.');
++      // A random folder per upload means a new file can never overwrite an older one.
++      const key = `${FOLDER}${new Date().toISOString().slice(0, 10)}/${crypto.randomUUID()}/${name}`;
++      const url = await getSignedUrl(client, new PutObjectCommand({ Bucket: bucket, Key: key }), { expiresIn: LINK_SECONDS });
++      return { key, url };
++    },
++
++    /** A link that downloads one stored file under its own name. */
++    async downloadLink(key) {
++      const name = fileName(key);
++      if (!key.startsWith(FOLDER) || !name) throw new StorageError(400, 'Unknown file.');
++      const encodedName = encodeURIComponent(name).replace(/[!'()*]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
++      const command = new GetObjectCommand({
++        Bucket: bucket,
++        Key: key,
++        ResponseContentDisposition: `attachment; filename*=UTF-8''${encodedName}`,
++      });
++      return getSignedUrl(client, command, { expiresIn: LINK_SECONDS });
++    },
++  };
++}
++
++/** Allows only signed-in, all-plant users: storage holds every plant's files, like the Import Center. */
++async function requireAllPlantSession(backend) {
++  const response = await backend('/api/react/dashboard');
++  if (response.status >= 300 && response.status < 400) throw new StorageError(401, 'Please sign in to continue.');
++  const session = response.ok ? (await response.json().catch(() => null))?.session : null;
++  if (!session) throw new StorageError(503, 'Your login could not be checked because the billing server is unavailable.');
++  // When login is switched off in config.json nobody has been identified, so storage stays closed.
++  if (!session.logged_in) throw new StorageError(401, 'Please sign in to continue.');
++  if (!session.can_mutate) throw new StorageError(403, 'File storage is available to an administrator or all-plant session.');
++}
++
++/**
++ * Answers /api/storage/* requests.
++ * `backend(path)` must GET that path from the Flask app as the current user.
++ */
++export async function handleStorage(request, env, backend) {
++  const json = (status, body) => Response.json(body, { status, headers: { 'cache-control': 'no-store' } });
++  const { pathname, searchParams } = new URL(request.url);
++  try {
++    await requireAllPlantSession(backend);
++    const storage = createStorage(env);
++    switch (`${request.method} ${pathname}`) {
++      case 'GET /api/storage/files':
++        return json(200, { ok: true, ...(await storage.list()) });
++      case 'POST /api/storage/upload-link': {
++        const body = await request.json().catch(() => null);
++        return json(200, { ok: true, ...(await storage.uploadLink(body?.name)) });
++      }
++      case 'GET /api/storage/download-link':
++        return json(200, { ok: true, url: await storage.downloadLink(searchParams.get('key') ?? '') });
++      default:
++        throw new StorageError(404, 'Unknown storage request.');
++    }
++  } catch (error) {
++    if (error instanceof StorageError) return json(error.status, { ok: false, error: error.message });
++    console.error('Storage request failed:', error);
++    // The provider's error code (NoSuchBucket, InvalidAccessKeyId, ...) says what to fix without exposing details.
++    const message = error instanceof S3ServiceException
++      ? `File storage refused the request (${error.name}).`
++      : 'File storage could not be reached. Check the AWS_ENDPOINT_URL_S3 setting.';
++    return json(502, { ok: false, error: message });
++  }
++}
+diff --git a/src/storage.test.js b/src/storage.test.js
+new file mode 100644
+index 0000000..c3935ea
+--- /dev/null
++++ b/src/storage.test.js
+@@ -0,0 +1,110 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { once } from 'node:events';
++import { createServer } from 'node:http';
++import worker from './index.js';
++
++const env = {
++  ORIGIN_BASE_URL: 'https://tunnel.example', AWS_ENDPOINT_URL_S3: 'https://storage.example', AWS_REGION: 'us-east-2',
++  AWS_ACCESS_KEY_ID: 'nak_live_test', AWS_SECRET_ACCESS_KEY: 'nsk_live_never_shown', S3_BUCKET: 'bills',
++};
++const session = value => async () => Response.json({ ok: true, session: value });
++const allPlants = session({ logged_in: true, can_mutate: true });
++
++/** Calls a storage route on the Worker while `flask` answers its login check. */
++async function call(path, { flask = allPlants, settings = env, ...init } = {}) {
++  const previous = globalThis.fetch;
++  globalThis.fetch = flask;
++  try {
++    const response = await worker.fetch(new Request('https://billing.example/api/storage/' + path, init), settings);
++    const text = await response.text();
++    assert.doesNotMatch(text, /nsk_live_never_shown/);
++    return { status: response.status, ...JSON.parse(text) };
++  } finally { globalThis.fetch = previous; }
++}
++const uploadLink = (name, options) => call('upload-link', { method: 'POST', body: JSON.stringify({ name }), ...options });
++const downloadLink = (key, options) => call('download-link?key=' + encodeURIComponent(key), options);
++
++test('storage stays closed unless Flask confirms a signed-in all-plant session', async () => {
++  for (const [status, flask] of [
++    [401, async () => new Response(null, { status: 302, headers: { location: '/login?next=/api/react/dashboard' } })],
++    [401, session({ logged_in: false, can_mutate: true })], // Login switched off in config.json.
++    [403, session({ logged_in: true, can_mutate: false })], // Single-plant viewer.
++    [503, async () => new Response('Bad gateway', { status: 502 })],
++    [503, async () => new Response('<html>not the API</html>')],
++    [503, async () => { throw new Error('tunnel down'); }],
++  ]) {
++    for (const result of [await call('files', { flask }), await uploadLink('a.csv', { flask }), await downloadLink('billing-files/a.csv', { flask })]) {
++      assert.equal(result.status, status);
++      assert.equal(result.ok, false);
++      assert.equal(result.url, undefined);
++    }
++  }
++});
++
++test('login check sends Flask the visitor cookie and no other client header', async () => {
++  let seen;
++  await uploadLink('a.csv', { flask: async req => { seen = req; return allPlants(); }, headers: { Cookie: 'session=test', 'X-Fifo-Origin-Token': 'attacker' } });
++  assert.equal(seen.url, 'https://tunnel.example/api/react/dashboard');
++  assert.equal(seen.method, 'GET');
++  assert.deepEqual([...seen.headers], [['cookie', 'session=test']]);
++});
++
++test('upload link is short-lived, keeps the file name and never reuses a location', async () => {
++  const [first, second] = [await uploadLink('Sharma & Sons शेड्यूल #5.xlsx'), await uploadLink('Sharma & Sons शेड्यूल #5.xlsx')];
++  assert.equal(first.status, 200);
++  assert.match(first.key, /^billing-files\/\d{4}-\d\d-\d\d\/[0-9a-f-]{36}\/Sharma & Sons शेड्यूल #5\.xlsx$/);
++  assert.notEqual(first.key, second.key);
++  const url = new URL(first.url);
++  assert.equal(decodeURIComponent(url.pathname), '/bills/' + first.key);
++  assert.equal(url.searchParams.get('X-Amz-Expires'), '300');
++  // A checksum signed here would be for an empty file, so storage would refuse every real upload.
++  assert.deepEqual([...url.searchParams.keys()].filter(name => /checksum/i.test(name)), []);
++});
++
++test('only CSV and Excel names are accepted, and a name cannot add folders', async () => {
++  for (const name of ['macro.exe', 'report.csv.exe', 'csv', '', null, undefined]) assert.equal((await uploadLink(name)).status, 400);
++  assert.equal((await call('upload-link', { method: 'POST', body: 'not json' })).status, 400);
++  assert.match((await uploadLink('../a\\b\n.CSV')).key, /\/\.\._a_b_\.CSV$/);
++  assert.equal((await uploadLink('x'.repeat(500) + '.csv')).key.split('/').pop(), 'x'.repeat(116) + '.csv');
++});
++
++test('download link saves under the original name and stays inside the app folder', async () => {
++  const key = "billing-files/2026-12-22/id/Q3 'final' & शेड्यूल.csv";
++  const url = new URL((await downloadLink(key)).url);
++  assert.equal(decodeURIComponent(url.pathname), '/bills/' + key);
++  assert.equal(url.searchParams.get('X-Amz-Expires'), '300');
++  assert.equal(url.searchParams.get('response-content-disposition'), `attachment; filename*=UTF-8''Q3%20%27final%27%20%26%20${encodeURIComponent('शेड्यूल')}.csv`);
++  for (const other of ['', 'billing-files/', 'other-app/secret.csv']) assert.equal((await downloadLink(other)).status, 400);
++});
++
++test('missing settings are named, and quotes copied from a .env file are ignored', async () => {
++  const missing = await call('files', { settings: { ...env, S3_BUCKET: '', AWS_REGION: undefined } });
++  assert.equal(missing.status, 503);
++  assert.match(missing.error, /Missing: AWS_REGION, S3_BUCKET\.$/);
++  const quoted = await uploadLink('a.csv', { settings: { ...env, S3_BUCKET: '"bills"' } });
++  assert.match(new URL(quoted.url).pathname, /^\/bills\//);
++});
++
++test('lists every page newest first, and shows only the code of a storage error', async t => {
++  t.mock.method(console, 'error', () => {});
++  const file = (key, day) => `<Contents><Key>${key}</Key><LastModified>2026-12-${day}T10:00:00.000Z</LastModified><Size>5</Size></Contents>`;
++  const server = createServer((req, res) => {
++    const { pathname, searchParams } = new URL(req.url, 'http://storage');
++    if (pathname.startsWith('/missing')) return res.writeHead(404).end('<Error><Code>NoSuchBucket</Code><Message>private detail</Message></Error>');
++    return res.end(searchParams.get('continuation-token') === 'page-2'
++      ? `<ListBucketResult><IsTruncated>false</IsTruncated>${file('billing-files/b/new &amp; last.csv', 21)}</ListBucketResult>`
++      : `<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>page-2</NextContinuationToken>${file('billing-files/a/old.csv', 19)}${file('billing-files/', 20)}</ListBucketResult>`);
++  }).listen(0, '127.0.0.1');
++  await once(server, 'listening');
++  try {
++    const settings = { ...env, AWS_ENDPOINT_URL_S3: `http://127.0.0.1:${server.address().port}` };
++    const { files, total } = await call('files', { settings });
++    assert.deepEqual(files.map(f => [f.name, f.size, f.modified]), [['new & last.csv', 5, '2026-12-21T10:00:00.000Z'], ['old.csv', 5, '2026-12-19T10:00:00.000Z']]);
++    assert.equal(total, 2);
++    const failed = await call('files', { settings: { ...settings, S3_BUCKET: 'missing' } });
++    assert.equal(failed.status, 502);
++    assert.match(failed.error, /\(NoSuchBucket\)/);
++    assert.doesNotMatch(failed.error, /private detail/);
++  } finally { server.close(); server.closeAllConnections(); }
++});
+diff --git a/wrangler.jsonc b/wrangler.jsonc
+index 8458a26..1b10dfe 100644
+--- a/wrangler.jsonc
++++ b/wrangler.jsonc
+@@ -3,6 +3,11 @@
+   "name": "billing-fifo",
+   "main": "src/index.js",
+   "compatibility_date": "2026-12-21",
++  // The AWS SDK's browser build needs DOMParser, which Workers do not have, so listing
++  // files would crash. Use the parser the SDK ships for Node (aws/aws-sdk-js-v3#8450).
++  "alias": {
++    "@aws-sdk/xml-builder": "@aws-sdk/xml-builder/dist-cjs/index.js"
++  },
+   "assets": {
+     "directory": "fifo_billing_system/react/dist",
+     "binding": "ASSETS",
